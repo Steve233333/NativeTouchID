@@ -618,14 +618,15 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
     if (rc) return rc;
     uint32_t uid = [self shengUserID];
     int userFile = [self catalogFileStatus:[CatacombComponent componentForUserID:uid]];
-    if (userFile == 0) {
+    BOOL hasUserCatalog = (userFile == 0);
+    if (hasUserCatalog) {
         rc = [self catalogFileStatus:[CatacombComponent masterComponent]];
         if (!rc) rc = [self readCatacombState];
-        if (!rc) rc = [self checkCatacombForUser:uid];
     } else if (userFile != ENOENT) {
         return userFile;
     }
     if (!rc) rc = [self synchronizeCatalogWithFpcTemplatesForUser:uid];
+    if (!rc && hasUserCatalog) rc = [self checkCatacombForUser:uid];
     if (!rc) rc = [self verifyMesaCatalog];
     if (!rc && [self identitiesCount]) rc = [self updatePropertiesOfIdentities];
     if (!rc) [self setTemplatesAtBoot:[self identitiesCount] != 0];
