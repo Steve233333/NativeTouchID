@@ -671,44 +671,20 @@ int sheng_fpc_begin_identify(sheng_fpc_client *c, uint32_t *enrolled_count, int3
     return 0;
 }
 
-int sheng_fpc_identify(sheng_fpc_client *c, uint32_t *matched_fid, uint32_t *matched,
-                       int32_t *ta_status)
+/* BIO_IDENTIFY returns the match decision at +0x30, score at +0x34 and the
+ * matched database slot at +0x38.  On a match, the TA moves that template to
+ * slot 0 before returning, so a follow-up GET_INDICES yields the matched FID
+ * first.  Do not reload the database here: the identify session is still open
+ * until IDENTIFY_UPDATE completes. */
+static int fpc_get_indices_raw(sheng_fpc_client *c, sheng_fpc_fid *out, uint32_t max,
+                               uint32_t *count, int32_t *ta_status)
 {
     if (!c || c->fd < 0) return -1;
-    uint8_t buf[SHENG_FP_TA_BIO_MIN_SIZE];
-    int32_t st = -1;
-    if (fpc_ta_cmd(c->fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY, buf, sizeof(buf), &st) != 0)
-        return -1;
-    if (ta_status) *ta_status = st;
-    if (matched) *matched = sheng_fp_get_le32(buf + 0x30);
-    /* BIO_IDENTIFY returns the matched template FID at +0x10 (same slot as
-     * BIO_END_ENROLL); +0x38 is always zero. */
-    if (matched_fid) *matched_fid = sheng_fp_get_le32(buf + 0x10);
-    return 0;
-}
-
-int sheng_fpc_identify_update(sheng_fpc_client *c, int *updated)
-{
-    if (!c || c->fd < 0) return -1;
-    uint8_t buf[SHENG_FP_TA_BIO_MIN_SIZE];
-    int32_t st = -1;
-    if (fpc_ta_cmd(c->fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY_UPDATE, buf, sizeof(buf),
-                   &st) != 0) return -1;
-    int did_update = (st == 0 && sheng_fp_get_le32(buf + 0x10) == 1);
-    if (did_update && sheng_fpc_save_db(c) != 0) return -1;
-    if (updated) *updated = did_update;
-    return 0;
-}
-
-int sheng_fpc_list(sheng_fpc_client *c, sheng_fpc_fid *out, uint32_t max, uint32_t *count,
-                   int32_t *ta_status)
-{
-    if (count) *count = 0;
-    if (sheng_fpc_ensure_ready(c) != 0) return -1;
     uint8_t buf[SHENG_FP_TA_BIO_MIN_SIZE];
     int32_t st = -1;
     if (fpc_ta_cmd_param(c->fd, SHENG_FP_TA_TARGET_BIO, FPC_BIO_CMD_GET_INDICES, 16u, buf,
-                         sizeof(buf), &st) != 0) return -1;
+                         sizeof(buf), &st) != 0)
+        return -1;
     if (ta_status) *ta_status = st;
     if (st != 0) return -2;
     uint32_t n = sheng_fp_get_le32(buf + 0x10);
@@ -719,6 +695,55 @@ int sheng_fpc_list(sheng_fpc_client *c, sheng_fpc_fid *out, uint32_t max, uint32
     }
     if (count) *count = n;
     return 0;
+}
+
+int sheng_fpc_identify(sheng_fpc_client *c, uint32_t *matched_fid, uint32_t *matched,
+                       uint32_t *score, int32_t *ta_status)
+{
+    if (!c || c->fd < 0) return -1;
+    if (matched_fid) *matched_fid = 0;
+    if (matched) *matched = 0;
+    if (score) *score = 0;
+    uint8_t buf[SHENG_FP_TA_BIO_MIN_SIZE];
+    int32_t st = -1;
+    if (fpc_ta_cmd(c->fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY, buf, sizeof(buf), &st) != 0)
+        return -1;
+    if (ta_status) *ta_status = st;
+    uint32_t decision = sheng_fp_get_le32(buf + 0x30);
+    if (matched) *matched = decision;
+    if (score) *score = sheng_fp_get_le32(buf + 0x34);
+    if (st == 0 && decision == 1u) {
+        sheng_fpc_fid fids[SHENG_FPC_MAX_IDENTITIES];
+        uint32_t count = 0;
+        if (fpc_get_indices_raw(c, fids, SHENG_FPC_MAX_IDENTITIES, &count, NULL) == 0 &&
+            count > 0 && fids[0].fid != 0) {
+            if (matched_fid) *matched_fid = fids[0].fid;
+        }
+    }
+    return 0;
+}
+
+int sheng_fpc_identify_update(sheng_fpc_client *c, int *updated)
+{
+    if (!c || c->fd < 0) return -1;
+    uint8_t buf[SHENG_FP_TA_BIO_MIN_SIZE];
+    int32_t st = -1;
+    if (fpc_ta_cmd(c->fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY_UPDATE, buf, sizeof(buf),
+                   &st) != 0) return -1;
+    if (updated) *updated = 0;
+    if (st != 0) return -2;
+    int did_update = (sheng_fp_get_le32(buf + 0x10) == 1);
+    if (did_update && sheng_fpc_save_db(c) != 0) return -1;
+    if (updated) *updated = did_update;
+    return 0;
+}
+
+int sheng_fpc_list(sheng_fpc_client *c, sheng_fpc_fid *out, uint32_t max, uint32_t *count,
+                   int32_t *ta_status)
+{
+    if (count) *count = 0;
+    if (sheng_fpc_ensure_ready(c) != 0) return -1;
+    return fpc_get_indices_raw(c, out, max, count, ta_status);
 }
 
 int sheng_fpc_delete(sheng_fpc_client *c, uint32_t fid, int32_t *ta_status)

@@ -67,10 +67,12 @@ int sheng_fpc_check_lost(sheng_fpc_client *c, int *lost, int32_t *ta_status);
 int sheng_fpc_wait_release(sheng_fpc_client *c, unsigned max_ms);
 int sheng_fpc_enroll_step(sheng_fpc_client *c, uint32_t *remaining, int32_t *ta_status);
 
-/* Matching. */
+/* Matching. `matched` is the TA decision at +0x30 (1 = match, 0/2 = miss).
+ * On a decision of 1, `matched_fid` is resolved from the DB slot that the TA
+ * moved to slot 0; otherwise it is 0. */
 int sheng_fpc_begin_identify(sheng_fpc_client *c, uint32_t *enrolled_count, int32_t *ta_status);
 int sheng_fpc_identify(sheng_fpc_client *c, uint32_t *matched_fid, uint32_t *matched,
-                       int32_t *ta_status);
+                       uint32_t *score, int32_t *ta_status);
 int sheng_fpc_identify_update(sheng_fpc_client *c, int *updated);
 
 /* Arm the one-shot AKS BioUnlocked state after a real forUnlock match. */

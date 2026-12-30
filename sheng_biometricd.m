@@ -537,22 +537,49 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
     return S_ISREG(st.st_mode) && st.st_size > 0 ? 0 : EIO;
 }
 
-/* First run with templates already present in the shared FPC TA database
- * (for example enrolled through Xiaomi Fingerprint.app before Touch ID was
- * enabled): adopt each hardware fingerprint index as a BiometricKit identity so
- * the existing templates can be matched and removed from System Settings. */
-- (void)adoptUncataloguedTemplatesForUser:(uint32_t)uid
+/* Keep the BiometricKit catacomb synchronized with the hardware FPC database.
+ * Both sides can change behind the other's back: the bundled CLI can enroll or
+ * delete templates directly, and older firmware/app installs may predate the
+ * Touch ID catalog. Adopt missing FIDs and drop catalog entries whose template
+ * no longer exists before verifyMesaCatalog runs. */
+- (int)synchronizeCatalogWithFpcTemplatesForUser:(uint32_t)uid
 {
-    if ([super identitiesCount] != 0) return;
-    if (fpc_session_begin() != 0) return;
+    int lock_rc = fpc_session_begin();
+    if (lock_rc != 0) return lock_rc;
     sheng_fpc_fid fids[SHENG_MAX_IDENTITIES];
     uint32_t count = 0;
     int32_t ta_status = -1;
     int rc = sheng_fpc_list(&gFpc, fids, SHENG_MAX_IDENTITIES, &count, &ta_status);
     fpc_session_end();
-    if (rc != 0 || count == 0) return;
+    if (rc != 0) {
+        TERR("catalog sync list failed rc=%d ta=%d", rc, ta_status);
+        return rc == -2 ? EIO : (errno ?: EIO);
+    }
+
+    NSMutableSet<NSNumber *> *hardwareFids = [NSMutableSet setWithCapacity:count];
+    for (uint32_t i = 0; i < count && i < SHENG_MAX_IDENTITIES; i++)
+        [hardwareFids addObject:@(fids[i].fid)];
+
+    NSRecursiveLock *lock = [self catacombLock];
+    [lock lock];
+    NSArray<BiometricKitIdentity *> *existing = [super identitiesOfUser:uid];
+    NSMutableSet<NSNumber *> *catalogFids = [NSMutableSet setWithCapacity:existing.count];
+    NSMutableArray<BiometricKitIdentity *> *removed = [NSMutableArray array];
+    for (BiometricKitIdentity *ident in existing) {
+        NSNumber *fid = @((uint32_t)ident.entity);
+        if ([hardwareFids containsObject:fid]) {
+            [catalogFids addObject:fid];
+        } else {
+            [removed addObject:ident];
+        }
+    }
+    for (BiometricKitIdentity *ident in removed)
+        [self removeIdentityObject:ident];
+
     NSMutableArray<BiometricKitIdentity *> *adopted = [NSMutableArray array];
-    for (uint32_t i = 0; i < count; i++) {
+    for (uint32_t i = 0; i < count && i < SHENG_MAX_IDENTITIES; i++) {
+        NSNumber *fid = @(fids[i].fid);
+        if (fids[i].fid == 0 || [catalogFids containsObject:fid]) continue;
         BiometricKitIdentity *ident = [BiometricKitIdentity biometricKitIdentity];
         if (!ident) ident = [[BiometricKitIdentity alloc] init];
         ident.uuid = [NSUUID UUID];
@@ -562,14 +589,27 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
         ident.entity = (int)fids[i].fid;
         ident.name = [self nextDefaultFingerNameForUser:uid];
         ident.creationTime = [NSDate date];
-        [super addIdentityObject:ident];
+        [self addIdentityObject:ident];
+        [catalogFids addObject:fid];
         [adopted addObject:ident];
     }
-    for (BiometricKitIdentity *ident in adopted) {
-        int save_rc = [self saveCatacombForIdentity:ident];
-        if (save_rc) TERR("adopt template fid=%d save failed rc=%d", ident.entity, save_rc);
+
+    if (removed.count != 0 || adopted.count != 0) {
+        NSMutableArray<CatacombComponent *> *components = [NSMutableArray arrayWithCapacity:2];
+        CatacombComponent *master = [CatacombComponent masterComponent];
+        CatacombComponent *user = [CatacombComponent componentForUserID:uid];
+        if (master) [components addObject:master];
+        if (user) [components addObject:user];
+        rc = components.count != 0 ? [self saveCatacombForComponents:components] : EINVAL;
+        if (rc != 0)
+            TERR("catalog sync save failed rc=%d removed=%lu adopted=%lu",
+                 rc, (unsigned long)removed.count, (unsigned long)adopted.count);
+        else
+            TLOG("catalog sync uid=%u removed=%lu adopted=%lu total=%u",
+                 uid, (unsigned long)removed.count, (unsigned long)adopted.count, count);
     }
-    TLOG("adopted %u existing FPC template(s) into Touch ID catalog", count);
+    [lock unlock];
+    return rc;
 }
 
 - (int)prepareMesaCatalog
@@ -585,7 +625,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
     } else if (userFile != ENOENT) {
         return userFile;
     }
-    if (!rc) [self adoptUncataloguedTemplatesForUser:uid];
+    if (!rc) rc = [self synchronizeCatalogWithFpcTemplatesForUser:uid];
     if (!rc) rc = [self verifyMesaCatalog];
     if (!rc && [self identitiesCount]) rc = [self updatePropertiesOfIdentities];
     if (!rc) [self setTemplatesAtBoot:[self identitiesCount] != 0];
@@ -1530,7 +1570,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
         BOOL prewake_logged = NO;
 
         while (atomic_load(&_activeSeq) == seq) {
-            uint32_t matched_fid = 0, matched = 0;
+            uint32_t matched_fid = 0, matched = 0, score = 0;
             int32_t st = -1;
             int irc = -1;
 
@@ -1606,12 +1646,18 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                 }
                 if (cap_rc < 0) break;
                 TLOG("match prewake touch uid=%u", uid);
-                irc = sheng_fpc_identify(&gFpc, &matched_fid, &matched, &st);
+                irc = sheng_fpc_identify(&gFpc, &matched_fid, &matched, &score, &st);
                 if (atomic_load(&_activeSeq) != seq) break;
                 if (irc == 0 && st == 0) {
-                    (void)sheng_fpc_identify_update(&gFpc, NULL);
-                    if (matched == 0) {
-                        TLOG("match premiss ignored uid=%u fid=%u", uid, matched_fid);
+                    int update_rc = sheng_fpc_identify_update(&gFpc, NULL);
+                    if (update_rc != 0) {
+                        TERR("match prewake identify finish failed rc=%d", update_rc);
+                        begin_failed = YES;
+                        break;
+                    }
+                    if (matched != 1) {
+                        TLOG("match premiss ignored uid=%u matched=%u score=%u fid=%u",
+                             uid, matched, score, matched_fid);
                         [self waitForReleaseLowPowerWithSeq:seq];
                         dispatch_async(cmdQ, ^{
                             if (atomic_load(&_activeSeq) == seq)
@@ -1628,7 +1674,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                         TLOG("match preheld released uid=%u fid=%u", uid, matched_fid);
                     }
                 } else {
-                    TLOG("match prewake error uid=%u irc=%d st=%d", uid, irc, st);
+                    TLOG("match prewake error uid=%u irc=%d st=%d score=%u", uid, irc, st, score);
                     [self waitForReleaseLowPowerWithSeq:seq];
                     dispatch_async(cmdQ, ^{
                         if (atomic_load(&_activeSeq) == seq)
@@ -1684,11 +1730,16 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                     continue;
                 }
 
-                irc = sheng_fpc_identify(&gFpc, &matched_fid, &matched, &st);
+                irc = sheng_fpc_identify(&gFpc, &matched_fid, &matched, &score, &st);
                 if (atomic_load(&_activeSeq) != seq) break;
                 if (irc == 0 && st == 0) {
-                    (void)sheng_fpc_identify_update(&gFpc, NULL);
-                    if (forUnlock && matched != 0 && sheng_display_is_asleep()) {
+                    int update_rc = sheng_fpc_identify_update(&gFpc, NULL);
+                    if (update_rc != 0) {
+                        TERR("match identify finish failed rc=%d", update_rc);
+                        begin_failed = YES;
+                        break;
+                    }
+                    if (forUnlock && matched == 1 && sheng_display_is_asleep()) {
                         TLOG("match preheld uid=%u fid=%u", uid, matched_fid);
                         if (!sheng_hold_pending_match(&gFpc, seq, &_activeSeq)) {
                             TLOG("match preheld dropped uid=%u fid=%u", uid, matched_fid);
@@ -1699,10 +1750,10 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                 }
             }
 
-            /* The FPC TA returns a non-zero matched value for one or more matching
-             * templates (a finger enrolled twice can yield matched=2); accept any
-             * non-zero match and resolve the returned FID in the identity catalog. */
-            if (irc == 0 && st == 0 && matched != 0) {
+            /* The FPC TA decision at +0x30 is 1 for a match; 0 and 2 are
+             * rejected/miss results. The bridge resolves matched_fid only for
+             * decision 1 by reading the matched template from DB slot 0. */
+            if (irc == 0 && st == 0 && matched == 1) {
                 __block BOOL shouldStop = stopOnSuccess;
                 dispatch_sync(cmdQ, ^{
                     if (atomic_load(&_activeSeq) != seq) { shouldStop = YES; return; }
@@ -1769,8 +1820,8 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                         unlockedNow = (sheng_fpc_arm_bio_unlock(&gFpc) == 0);
                     uint32_t sks = 0;
                     [self performGetSKSLockStateCommand:uid outState:&sks];
-                    TLOG("match ok uid=%u fid=%u matched=%u unlock=%d armed=%d sks=0x%x",
-                         uid, matched_fid, matched, forUnlock ? 1 : 0, unlockedNow ? 1 : 0, sks);
+                    TLOG("match ok uid=%u fid=%u matched=%u score=%u unlock=%d armed=%d sks=0x%x",
+                         uid, matched_fid, matched, score, forUnlock ? 1 : 0, unlockedNow ? 1 : 0, sks);
                     NSDictionary *details = @{
                         @"BKMatchDetailLockoutState": @(sks),
                         @"BKMatchDetailUnlocked": @(unlockedNow),
@@ -1786,8 +1837,8 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                 dispatch_sync(cmdQ, ^{
                     if (atomic_load(&_activeSeq) != seq) { lockedNow = YES; return; }
                     if (forUnlock && sheng_display_is_asleep()) {
-                        TLOG("match premiss ignored uid=%u irc=%d st=%d matched=%u fid=%u",
-                             uid, irc, st, matched, matched_fid);
+                        TLOG("match premiss ignored uid=%u irc=%d st=%d matched=%u score=%u fid=%u",
+                             uid, irc, st, matched, score, matched_fid);
                         return;
                     }
                     BOOL lockedOutNow = NO;
@@ -1814,8 +1865,9 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                         if (self->_currentOp == op) self->_currentOp = nil;
                         [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:client];
                     }
-                    TLOG("match miss uid=%u irc=%d st=%d matched=%u fid=%u fail=%u locked=%d sks=0x%x",
-                         uid, irc, st, matched, matched_fid, self->_bioFailCount, lockedNow ? 1 : 0, sks);
+                    TLOG("match miss uid=%u irc=%d st=%d matched=%u score=%u fid=%u fail=%u locked=%d sks=0x%x",
+                         uid, irc, st, matched, score, matched_fid, self->_bioFailCount,
+                         lockedNow ? 1 : 0, sks);
                     NSDictionary *details = @{
                         @"BKMatchDetailLockoutState": @(sks),
                         @"BKMatchDetailUnlocked": @NO,
