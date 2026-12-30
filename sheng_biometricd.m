@@ -595,18 +595,31 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
     }
 
     if (removed.count != 0 || adopted.count != 0) {
-        NSMutableArray<CatacombComponent *> *components = [NSMutableArray arrayWithCapacity:2];
-        CatacombComponent *master = [CatacombComponent masterComponent];
-        CatacombComponent *user = [CatacombComponent componentForUserID:uid];
-        if (master) [components addObject:master];
-        if (user) [components addObject:user];
-        rc = components.count != 0 ? [self saveCatacombForComponents:components] : EINVAL;
-        if (rc != 0)
-            TERR("catalog sync save failed rc=%d removed=%lu adopted=%lu",
-                 rc, (unsigned long)removed.count, (unsigned long)adopted.count);
-        else
-            TLOG("catalog sync uid=%u removed=%lu adopted=%lu total=%u",
-                 uid, (unsigned long)removed.count, (unsigned long)adopted.count, count);
+        /* BiometricKitXPCServer treats the built-in sensor as a removable
+         * accessory group when archiving. Newly adopted identities have no
+         * accessory yet, so identitiesOfComponent: skips them and writes an
+         * empty CatacombIdentityList. The stock enrollment path runs this
+         * property pass before saving for exactly that reason. */
+        if ([super identitiesCount] != 0) {
+            rc = [self updatePropertiesOfIdentities];
+            if (rc != 0)
+                TERR("catalog sync properties failed rc=%d removed=%lu adopted=%lu",
+                     rc, (unsigned long)removed.count, (unsigned long)adopted.count);
+        }
+        if (rc == 0) {
+            NSMutableArray<CatacombComponent *> *components = [NSMutableArray arrayWithCapacity:2];
+            CatacombComponent *master = [CatacombComponent masterComponent];
+            CatacombComponent *user = [CatacombComponent componentForUserID:uid];
+            if (master) [components addObject:master];
+            if (user) [components addObject:user];
+            rc = components.count != 0 ? [self saveCatacombForComponents:components] : EINVAL;
+            if (rc != 0)
+                TERR("catalog sync save failed rc=%d removed=%lu adopted=%lu",
+                     rc, (unsigned long)removed.count, (unsigned long)adopted.count);
+            else
+                TLOG("catalog sync uid=%u removed=%lu adopted=%lu total=%u",
+                     uid, (unsigned long)removed.count, (unsigned long)adopted.count, count);
+        }
     }
     [lock unlock];
     return rc;
@@ -622,6 +635,12 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
     if (hasUserCatalog) {
         rc = [self catalogFileStatus:[CatacombComponent masterComponent]];
         if (!rc) rc = [self readCatacombState];
+        if (!rc) {
+            int loadRc = [self loadCatacombForUser:uid];
+            TLOG("catalog preload uid=%u rc=%d identities=%llu",
+                 uid, loadRc, (unsigned long long)[super identitiesCount]);
+            if (loadRc != 0 && loadRc != ESTALE) rc = loadRc;
+        }
     } else if (userFile != ENOENT) {
         return userFile;
     }
